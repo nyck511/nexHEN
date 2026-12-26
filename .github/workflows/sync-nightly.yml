@@ -1,0 +1,87 @@
+name: Sync official nightly
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-official-nightly
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'nyck511/nexHEN'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fast-forward nightly from official upstream
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node <<'NODE_SYNC'
+          const destination = "nyck511/nexHEN";
+          const upstream = "ItsJokerZz/nexHEN";
+          const branch = "nightly";
+          const dryRun = process.env.SYNC_DRY_RUN === "1";
+
+          async function api(path, method = "GET", body) {
+            const headers = {
+              Accept: "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "nyck511-nexhen-nightly-sync"
+            };
+            if (process.env.GH_TOKEN) headers.Authorization = `Bearer ${process.env.GH_TOKEN}`;
+            if (body) headers["Content-Type"] = "application/json";
+            const response = await fetch(`https://api.github.com${path}`, {
+              method, headers,
+              body: body ? JSON.stringify(body) : undefined,
+              signal: AbortSignal.timeout(20000)
+            });
+            if (!response.ok) throw new Error(`${method} ${path} failed: HTTP ${response.status}. No force update or retry is performed.`);
+            return response.json();
+          }
+
+          function commit(ref) {
+            if (ref.ref !== `refs/heads/${branch}` || ref.object?.type !== "commit" ||
+                !/^[0-9a-f]{40}$/.test(ref.object.sha)) throw new Error("Unexpected nightly reference identity");
+            return ref.object.sha;
+          }
+
+          async function main() {
+            if (process.env.GITHUB_REPOSITORY !== destination) throw new Error("This workflow is scoped to nyck511/nexHEN");
+            if (!dryRun && !process.env.GH_TOKEN) throw new Error("The workflow GITHUB_TOKEN is required");
+            const repo = await api(`/repos/${destination}`);
+            if (!repo.fork || repo.full_name !== destination || repo.parent?.full_name !== upstream)
+              throw new Error("Fork/upstream identity changed; sync stopped");
+            const source = commit(await api(`/repos/${upstream}/git/ref/heads/${branch}`));
+            const current = commit(await api(`/repos/${destination}/git/ref/heads/${branch}`));
+            if (source === current) {
+              console.log(`${destination}:${branch} is already up to date at ${current}`);
+              return;
+            }
+            const comparison = await api(`/repos/${destination}/compare/${current}...${source}`);
+            if (comparison.status !== "ahead" || comparison.behind_by !== 0 || comparison.ahead_by <= 0 ||
+                comparison.base_commit?.sha !== current || comparison.merge_base_commit?.sha !== current)
+              throw new Error("Nightly has unique commits or is not an ancestor of upstream; sync stopped without changing it");
+            if (dryRun) {
+              console.log(`DRY RUN: would fast-forward ${destination}:${branch} from ${current} to ${source} (${comparison.ahead_by} commit(s)); no write sent`);
+              return;
+            }
+            // force:false also rejects a conflicting branch change that races this check.
+            // There is exactly one update attempt; the next scheduled run reads fresh state.
+            await api(`/repos/${destination}/git/refs/heads/${branch}`, "PATCH", {sha: source, force: false});
+            const after = commit(await api(`/repos/${destination}/git/ref/heads/${branch}`));
+            if (after !== source) throw new Error("Post-update reference differs; inspect the run before intervening");
+            console.log(`Synced ${destination}:${branch} from ${current} to ${source} (${comparison.ahead_by} commit(s))`);
+          }
+
+          main().catch(error => {
+            console.error(error.message);
+            process.exitCode = 1;
+          });
+          NODE_SYNC
